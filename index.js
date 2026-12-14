@@ -26,14 +26,20 @@
  * limitations under the License.
  */
 
-const debug = require('debug')('signalk-shrpi-monitor')
 const http = require('http');
 
-console.log("loading signalk-shrpi-monitor")
+// How long a single request to the daemon may take. The timeout follows the
+// poll interval, clamped to this range.
+const MIN_REQUEST_TIMEOUT_MS = 1000;
+const MAX_REQUEST_TIMEOUT_MS = 5000;
 
 module.exports = function(app) {
   var plugin = {};
-  var timer
+  var timer = null;
+  // Incremented on every start/stop so late responses from a previous run
+  // are ignored instead of being published or changing plugin status.
+  var generation = 0;
+  var activeRequests = new Set();
 
   plugin.id = "signalk-shrpi-monitor"
   plugin.name = "Sailor Hat monitor"
@@ -92,214 +98,237 @@ module.exports = function(app) {
   }
 
 
+  function withDefaults(options) {
+    const result = {};
+    const props = plugin.schema.properties;
+    Object.keys(props).forEach((key) => {
+      const value = options ? options[key] : undefined;
+      result[key] = (value === undefined || value === null || value === '') ? props[key].default : value;
+    });
+    return result;
+  }
+
+  // Issue a GET request to the daemon over the Unix socket and resolve with the parsed JSON body.
+  function requestJson(socketPath, path, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutHandle);
+        activeRequests.delete(request);
+        if (err) {
+          reject(err);
+        } else {
+          resolve(value);
+        }
+      };
+
+      const request = http.request({
+        socketPath: socketPath,
+        path: path,
+        method: 'GET',
+        headers: {
+          'Host': 'localhost',              // The 'Host' header is required
+        }
+      }, (response) => {
+        let data = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => {
+          data += chunk;
+        });
+        response.on('error', (error) => finish(error));
+        response.on('end', () => {
+          app.debug(`got ${path}: ${data}`);
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            finish(new Error(`HTTP ${response.statusCode} from ${path}`));
+            return;
+          }
+          try {
+            finish(null, JSON.parse(data));
+          } catch (error) {
+            finish(new Error(`invalid JSON from ${path}: ${error.message}`));
+          }
+        });
+      });
+
+      const timeoutHandle = setTimeout(() => {
+        request.destroy(new Error(`request to ${path} timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+
+      request.on('error', (error) => finish(error));
+      activeRequests.add(request);
+      request.end();
+    });
+  }
+
   plugin.start = function(options) {
-    debug("start");
-    console.log("starting signalk-shrpi-monitor");
+    // Make start() idempotent: never leave a previous poll loop running.
+    plugin.stop();
+
+    const config = withDefaults(options);
+    const myGeneration = generation;
+    const rate = Number(config.rate) > 0 ? Number(config.rate) : plugin.schema.properties.rate.default;
+    const rateMs = rate * 1000;
+    const timeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, Math.max(MIN_REQUEST_TIMEOUT_MS, rateMs));
+    const socketPath = config.default_socket;
+
+    app.debug(`start: socket=${socketPath} rate=${rateMs} ms timeout=${timeoutMs} ms`);
 
     // notify server, once, of units metadata
     app.handleMessage(plugin.id, {
         updates: [{
             meta: [{
-                    path: options.path_mcu_temp,
+                    path: config.path_mcu_temp,
                     value: {
                         units: "K"
                     }
                 },
                 {
-                    path: options.path_input_voltage,
+                    path: config.path_input_voltage,
                     value: {
                         units: "V"
                     }
                 },
                 {
-                    path: options.path_input_amps,
+                    path: config.path_input_amps,
                     value: {
                         units: "A"
                     }
                 },
                 {
-                    path: options.path_caps_voltage,
+                    path: config.path_caps_voltage,
                     value: {
                         units: "V"
                     }
                 },
                 {
-                  path: options.path_shrpi_state,
+                  path: config.path_shrpi_state,
                   value: {
-                    units: "string"
+                    description: "Sailor Hat power state"
                   }
                 },
                 {
-                  path: options.path_output_enabled,
+                  path: config.path_output_enabled,
                   value: {
-                    units: "string"
+                    description: "Sailor Hat 5V output enabled"
                   }
                 },
                 {
-                  path: options.path_watchdog_enabled,
+                  path: config.path_watchdog_enabled,
                   value: {
-                    units: "string"
+                    description: "Sailor Hat watchdog enabled"
                   }
                 },
             ]
         }]
     });
 
-    
-    
-    let isUpdating = false;
-    function updateEnv() {
-      if (isUpdating) {
-        debug("updateEnv called while we were already in progress of an update. skipping run");
-        return;
-      } 
-      isUpdating = true;
-      getSailorHatValues();
-      getSailorHatState();
-      isUpdating = false;
-      debug("updateEnv has finished running.");
+    // null = unknown, true = last poll succeeded, false = last poll failed
+    let healthy = null;
+    let lastErrorMessage = null;
+
+    function reportSuccess() {
+      if (healthy !== true) {
+        healthy = true;
+        lastErrorMessage = null;
+        app.setPluginStatus(`Receiving data from ${socketPath}`);
+      }
     }
-    function getSailorHatValues() {
+
+    function reportFailure(error) {
+      const message = `Unable to read Sailor Hat data from ${socketPath}: ${error.message}`;
+      app.debug(message);
+      if (healthy !== false || lastErrorMessage !== message) {
+        healthy = false;
+        lastErrorMessage = message;
+        app.setPluginError(message);
+        app.error(message);
+      }
+    }
+
+    function publishValues(values) {
       // {"V_in": 11.912109375, "V_supercap": 8.793017578125, "I_in": 0.3515625, "T_mcu": 298.9921875}
-      
-      const httpOptions = {
-        socketPath: options.default_socket, // Path to the Unix socket
-        path: '/values',                     // URL path of the request
-        method: 'GET',                      // HTTP method
-        headers: {
-          'Host': 'localhost',              // The 'Host' header is required
-        }
-      };
-
-      const request = http.request(httpOptions, (response) => {
-        let data = '';
-      
-        response.on('data', (chunk) => {
-          data += chunk;
-        });
-      
-        response.on('end', () => {
-          debug(`got values: ${data}`);
-          
-          try
+      const { V_in, V_supercap, I_in, T_mcu } = values;
+      app.handleMessage(plugin.id, {
+        updates: [
           {
-            const jsonData = JSON.parse(data);
-            // Destructure individual variables
-            const { V_in, V_supercap, I_in, T_mcu } = jsonData;
-  
-            app.handleMessage(plugin.id, {
-              updates: [
-                {
-                  values: [ 
-                    {
-                      path: options.path_input_voltage,
-                      value: Number(V_in)
-                    },
-                    {
-                      path: options.path_caps_voltage,
-                      value: Number(V_supercap)
-                    },
-                    {
-                      path: options.path_input_amps,
-                      value: Number(I_in)
-                    },
-                    {
-                      path: options.path_mcu_temp,
-                      value: Number(T_mcu)
-                    }
-                  ]
-                }
-              ]
-            });
+            values: [
+              { path: config.path_input_voltage, value: Number(V_in) },
+              { path: config.path_caps_voltage, value: Number(V_supercap) },
+              { path: config.path_input_amps, value: Number(I_in) },
+              { path: config.path_mcu_temp, value: Number(T_mcu) }
+            ]
           }
-          catch (error)
-          {
-            debug(`error parsing JSON: ${error}`);
-          }
-          
-        });
+        ]
       });
-      
-      request.on('error', (error) => {
-        debug(`Error on request: ${error}`);
-      });
-      
-      request.end();
     }
 
-    function getSailorHatState() {
+    function publishState(stateData) {
       // {"state": "POWER_ON_5V_ON", "5v_output_enabled": true, "watchdog_enabled": true}
-
-      const httpOptions = {
-        socketPath: options.default_socket, // Path to the Unix socket
-        path: '/state',                     // URL path of the request
-        method: 'GET',                      // HTTP method
-        headers: {
-          'Host': 'localhost',              // The 'Host' header is required
-        }
-      };
-
-      const request = http.request(httpOptions, (response) => {
-        let data = '';
-      
-        response.on('data', (chunk) => {
-          data += chunk;
-        });
-      
-        response.on('end', () => {
-          debug(`got state: ${data}`);
-          try {
-            const jsonData = JSON.parse(data);
-
-            // Destructure individual variables
-            const { state, "5v_output_enabled": outputEnabled, "watchdog_enabled": watchdogEnabled } = jsonData;
-
-            app.handleMessage(plugin.id, {
-              updates: [
-                {
-                  values: [ 
-                    {
-                      path: options.path_shrpi_state,
-                      value: state
-                    },
-                    {
-                      path: options.path_output_enabled,
-                      value: outputEnabled
-                    },
-                    {
-                      path: options.path_watchdog_enabled,
-                      value: watchdogEnabled
-                    },
-                  ]
-                }
-              ]
-            });
-          }
-          catch (error)
+      const { state, "5v_output_enabled": outputEnabled, "watchdog_enabled": watchdogEnabled } = stateData;
+      app.handleMessage(plugin.id, {
+        updates: [
           {
-            debug(`error parsing JSON: ${error}`);
+            values: [
+              { path: config.path_shrpi_state, value: state },
+              { path: config.path_output_enabled, value: outputEnabled },
+              { path: config.path_watchdog_enabled, value: watchdogEnabled }
+            ]
           }
-        });
+        ]
       });
-      
-      request.on('error', (error) => {
-        debug(`Error on request: ${error}`);
-      });
-      
-      request.end();
     }
 
-    debug(`interval set to ${options.rate}`);
+    let isUpdating = false;
+    async function updateEnv() {
+      if (isUpdating) {
+        app.debug("updateEnv called while a previous update is still in progress, skipping run");
+        return;
+      }
+      isUpdating = true;
+      try {
+        const [values, state] = await Promise.allSettled([
+          requestJson(socketPath, '/values', timeoutMs),
+          requestJson(socketPath, '/state', timeoutMs)
+        ]);
+        if (myGeneration !== generation) {
+          return; // plugin was stopped or restarted while requests were in flight
+        }
+        if (values.status === 'fulfilled') {
+          publishValues(values.value);
+        }
+        if (state.status === 'fulfilled') {
+          publishState(state.value);
+        }
+        const failed = [values, state].find((r) => r.status === 'rejected');
+        if (failed) {
+          reportFailure(failed.reason);
+        } else {
+          reportSuccess();
+        }
+      } catch (error) {
+        if (myGeneration === generation) {
+          reportFailure(error);
+        }
+      } finally {
+        isUpdating = false;
+      }
+    }
+
+    timer = setInterval(updateEnv, rateMs);
     updateEnv();
-    setInterval(updateEnv, options.rate * 1000);
   }
 
   plugin.stop = function() {
-    debug("plugin stopping")
-    if ( timer ) {
+    generation++;
+    if (timer) {
+      app.debug("plugin stopping");
       clearInterval(timer);
-      timer =  null;
+      timer = null;
     }
+    activeRequests.forEach((request) => request.destroy());
+    activeRequests.clear();
   }
 
   return plugin;
