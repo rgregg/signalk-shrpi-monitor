@@ -1,6 +1,6 @@
 {
   "name": "signalk-shrpi-monitor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Signal K Node Server Plugin for Sailor Hat state monitoring",
   "homepage": "https://github.com/rgregg/signalk-shrpi-monitor#readme",
   "keywords": [
@@ -16,17 +16,22 @@
     "url": "https://github.com/rgregg/signalk-shrpi-monitor/issues"
   },
   "bundleDependencies": [],
-  "dependencies": {
-    "debug": "^2.2.0"
-  },
   "deprecated": false,
   "license": "Apache-2.0",
   "main": "index.js",
+  "files": [
+    "index.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/rgregg/signalk-shrpi-monitor.git"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   }
 }
